@@ -10,34 +10,29 @@ const rl = readline.createInterface({
 	prompt: "> ",
 });
 
-let registeredUsername = "";
-let username = "";
-const users = new Map();
-
-// Generate RSA keypair for this client
 const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", {
 	modulusLength: 2048,
 	publicKeyEncoding: { type: "spki", format: "pem" },
 	privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
 
-// Sign a message
-function signMessage(text) {
-	const signer = crypto.createSign("SHA256");
-	signer.update(text);
-	signer.end();
-	return signer.sign(privateKey, "base64");
+let targetUsername = "";
+let username = "";
+const users = new Map();
+
+function encryptMessage(pubKeyPem, plaintext) {
+	return crypto
+		.publicEncrypt(pubKeyPem, Buffer.from(plaintext))
+		.toString("base64");
 }
 
-// Verify a message
-function verifyMessage(text, signature, pubKeyPem) {
+function decryptMessage(cipher) {
 	try {
-		const verifier = crypto.createVerify("SHA256");
-		verifier.update(text);
-		verifier.end();
-		return verifier.verify(pubKeyPem, signature, "base64");
-	} catch (err) {
-		return false;
+		return crypto
+			.privateDecrypt(privateKey, Buffer.from(cipher, "base64"))
+			.toString();
+	} catch {
+		return null;
 	}
 }
 
@@ -45,35 +40,36 @@ socket.on("connect", () => {
 	console.log("Connected to the server");
 
 	rl.question("Enter your username: ", (input) => {
-		username = input.trim();
-		registeredUsername = username;
+		username = input;
 		console.log(`Welcome, ${username} to the chat`);
 
-		// Send public key to server
-		socket.emit("registerPublicKey", {
-			username,
-			publicKey,
-		});
-
+		socket.emit("registerPublicKey", { username, publicKey });
 		rl.prompt();
 
 		rl.on("line", (message) => {
-			if (!message.trim()) {
-				rl.prompt();
-				return;
+			if (message.trim()) {
+				if ((match = message.match(/^!secret (\w+)$/))) {
+					targetUsername = match[1];
+					console.log(`Now secretly chatting with ${targetUsername}`);
+				} else if (message.match(/^!exit$/)) {
+					console.log(`No more secretly chatting with ${targetUsername}`);
+					targetUsername = "";
+				} else {
+					if (targetUsername && users.has(targetUsername)) {
+						const cipher = encryptMessage(users.get(targetUsername), message);
+						socket.emit("message", {
+							username,
+							message: JSON.stringify({
+								encrypted: true,
+								target: targetUsername,
+								cipher,
+							}),
+						});
+					} else {
+						socket.emit("message", { username, message });
+					}
+				}
 			}
-
-			if ((match = message.match(/^!impersonate (\w+)$/))) {
-				username = match[1];
-				console.log(`Now impersonating as ${username}`);
-			} else if (message.match(/^!exit$/)) {
-				username = registeredUsername;
-				console.log(`Now you are ${username}`);
-			} else {
-				const signature = signMessage(message);
-				socket.emit("message", { username, message, signature });
-			}
-
 			rl.prompt();
 		});
 	});
@@ -93,28 +89,30 @@ socket.on("newUser", (data) => {
 });
 
 socket.on("message", (data) => {
-	const { username: senderUsername, message: senderMessage, signature } = data;
+	const { username: senderUsername, message: senderMessage } = data;
 
-	// Ignore our own messages echoed back
-	if (senderUsername === registeredUsername) {
-		return rl.prompt();
-	}
+	if (senderUsername === username) return rl.prompt();
 
-	const senderPublicKey = users.get(senderUsername);
-
-	if (!senderPublicKey) {
-		console.log(
-			`${senderUsername}: ${senderMessage} (no public key, possible fake)`
-		);
-	} else {
-		const verified = verifyMessage(senderMessage, signature, senderPublicKey);
-		if (verified) {
-			console.log(`${senderUsername}: ${senderMessage}`);
+	try {
+		const parsed = JSON.parse(senderMessage);
+		if (parsed.encrypted && parsed.target) {
+			if (parsed.target === username) {
+				const decrypted = decryptMessage(parsed.cipher);
+				if (decrypted) {
+					console.log(`${senderUsername} (secret): ${decrypted}`);
+				} else {
+					console.log(`${senderUsername}: (failed to decrypt)`);
+				}
+			} else {
+				console.log(
+					`${senderUsername} (secret to ${parsed.target}): ${parsed.cipher}`
+				);
+			}
 		} else {
-			console.log(
-				`${senderUsername}: ${senderMessage} WARNING: this user is fake!`
-			);
+			console.log(`${senderUsername}: ${senderMessage}`);
 		}
+	} catch {
+		console.log(`${senderUsername}: ${senderMessage}`);
 	}
 
 	rl.prompt();
